@@ -47,8 +47,14 @@ desc "Apply vendor patches and rebuild clickhouse-cpp static lib"
 task :cpp_rebuild do
   vendor = "ext/clickhouse_native/vendor/clickhouse-cpp"
   arch = RbConfig::CONFIG["arch"] || "unknown"
-  build_dir = "tmp/cpp-build-#{arch}"
+  # extconf.rb decides between the plain and the OpenSSL build directory and
+  # records its choice here, so this task rebuilds the directory the Makefile
+  # was actually configured against.
+  marker = "tmp/cpp-build-#{arch}.dir"
   next unless File.exist?(File.join(vendor, "CMakeLists.txt"))
+  next unless File.exist?(marker)
+
+  build_dir = File.read(marker).strip
   next unless File.exist?(File.join(build_dir, "CMakeCache.txt"))
 
   # Re-apply any patches that have been reverted (e.g. after

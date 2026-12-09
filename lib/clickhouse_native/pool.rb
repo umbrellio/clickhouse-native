@@ -4,19 +4,26 @@ require "connection_pool"
 
 module ClickhouseNative
   class Pool
-    attr_reader :host, :port, :database
+    attr_reader :host, :port, :database, :secure
 
     def initialize(host:, port:, database: "default", user: "default", password: "",
                    compression: :none, logger: nil, settings: {},
                    pool_size: 5, pool_timeout: 5,
-                   ping_before_query: true, tcp_keepalive: true, retry_timeout: 1)
+                   ping_before_query: true, tcp_keepalive: true, retry_timeout: 1,
+                   secure: nil, ssl: nil)
       @host = host
+      ssl = nil if ssl == false
+      @secure = secure.nil? ? !ssl.nil? : secure
       @port = port
       @database = database
       client_kwargs = {
         host:, port:, database:, user:, password:, compression:, logger:, settings:,
         ping_before_query:, tcp_keepalive:, retry_timeout:
       }
+      # Only forward when asked for, so a gem built without OpenSSL keeps
+      # accepting every pre-existing call shape.
+      client_kwargs[:secure] = secure unless secure.nil?
+      client_kwargs[:ssl] = ssl unless ssl.nil?
       @pool = ConnectionPool.new(size: pool_size, timeout: pool_timeout) do
         Client.new(**client_kwargs)
       end

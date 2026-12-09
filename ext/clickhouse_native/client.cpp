@@ -17,6 +17,11 @@
 #include <clickhouse/exceptions.h>
 #include <clickhouse/types/types.h>
 
+#ifdef CHN_WITH_OPENSSL
+#include <openssl/crypto.h>
+#include <openssl/ssl.h>
+#endif
+
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -33,6 +38,8 @@ static VALUE rb_cClient;
 
 static VALUE err_base, err_connection, err_timeout, err_protocol,
              err_server, err_encoder, err_decoder, err_unsupported;
+static VALUE err_tls = Qnil;
+static VALUE err_tls_unavailable = Qnil;
 
 // Internal exceptions used to tag encoder / decoder failures and drive
 // them through raise_mapped_ex -> err_encoder / err_unsupported /
@@ -77,6 +84,13 @@ static void raise_mapped_ex(const std::exception& e) {
     }
     if (dynamic_cast<const ProtocolError*>(&e)) {
         rb_raise(err_protocol, "%s", e.what());
+    }
+    // TLS handshake / verification failures and reads on a TLS socket that
+    // the peer closed all surface as OpenSSLError (not std::system_error), so
+    // without this they would arrive as the bare base class and the pool
+    // would neither discard the client nor retry on a stale connection.
+    if (dynamic_cast<const OpenSSLError*>(&e)) {
+        rb_raise(err_tls, "%s", e.what());
     }
     if (dynamic_cast<const UnimplementedError*>(&e)) {
         rb_raise(err_unsupported, "%s", e.what());
@@ -720,6 +734,16 @@ static bool kwarg_bool(VALUE kwargs, const char* key, bool fallback) {
     return RTEST(v);
 }
 
+// Like kwarg_bool, but nil means "not set" (keeps the default). Used for the ssl:
+// options, where `verify: nil` (e.g. an unset ENV lookup) must not switch the
+// certificate check off. kwarg_bool keeps its nil == false behavior for the
+// pre-existing options (ping_before_query:, tcp_keepalive:).
+static bool kwarg_bool_or_default(VALUE kwargs, const char* key, bool fallback) {
+    VALUE v = rb_hash_lookup2(kwargs, ID2SYM(rb_intern(key)), Qundef);
+    if (v == Qundef || NIL_P(v)) return fallback;
+    return RTEST(v);
+}
+
 static unsigned int kwarg_uint(VALUE kwargs, const char* key, unsigned int fallback) {
     VALUE v = rb_hash_lookup2(kwargs, ID2SYM(rb_intern(key)), Qundef);
     if (v == Qundef || NIL_P(v)) return fallback;
@@ -862,14 +886,124 @@ static void reset_connection_no_gvl(Client* client) {
     if (!args.ran) { try { client->ResetConnection(); } catch (...) {} }
 }
 
-// Client.new(host:, port:, database:, user:, password:)
+
+// ------------------------------------------------------------------
+// TLS options (secure: / ssl:)
+// ------------------------------------------------------------------
+
+#ifdef CHN_WITH_OPENSSL
+static int tls_version_from(VALUE v) {
+    std::string s;
+    if (SYMBOL_P(v)) s = rb_id2name(SYM2ID(v));
+    else if (RB_TYPE_P(v, T_STRING)) s = StringValueCStr(v);
+    else if (FIXNUM_P(v)) s = std::to_string(NUM2INT(v));
+    // accept "1.2", "1.3", "tls1_2", "TLSv1.3", :tls1_3
+    std::string digits;
+    for (char ch : s) if (ch >= '0' && ch <= '9') digits += ch;
+    if (digits == "12") return TLS1_2_VERSION;
+    if (digits == "13") return TLS1_3_VERSION;
+    rb_raise(rb_eArgError,
+             "clickhouse-native: unsupported ssl[:min_tls] %s (expected \"1.2\" or \"1.3\")",
+             s.c_str());
+    return 0;
+}
+
+static void ssl_hash_lookup_strings(VALUE h, const char* key, std::vector<std::string>* out) {
+    VALUE v = rb_hash_lookup2(h, ID2SYM(rb_intern(key)), Qnil);
+    if (NIL_P(v)) return;
+    if (RB_TYPE_P(v, T_ARRAY)) {
+        for (long i = 0; i < RARRAY_LEN(v); i++) {
+            VALUE e = rb_ary_entry(v, i);
+            out->push_back(std::string(StringValueCStr(e)));
+        }
+    } else {
+        out->push_back(std::string(StringValueCStr(v)));
+    }
+}
+
+static ClientOptions::SSLOptions build_ssl_options(VALUE ssl_in) {
+    ClientOptions::SSLOptions so;
+    if (NIL_P(ssl_in)) return so;
+    Check_Type(ssl_in, T_HASH);
+
+    // Accept String and Symbol keys alike (config files give strings). Every
+    // lookup below is by Symbol, so normalise once here.
+    VALUE ssl = rb_hash_new();
+    {
+        VALUE pairs = rb_funcall(ssl_in, rb_intern("to_a"), 0);
+        for (long i = 0; i < RARRAY_LEN(pairs); i++) {
+            VALUE pair = rb_ary_entry(pairs, i);
+            VALUE k = rb_ary_entry(pair, 0);
+            if (SYMBOL_P(k)) {
+                rb_hash_aset(ssl, k, rb_ary_entry(pair, 1));
+            } else if (RB_TYPE_P(k, T_STRING)) {
+                rb_hash_aset(ssl, ID2SYM(rb_intern_str(k)), rb_ary_entry(pair, 1));
+            } else {
+                rb_raise(rb_eArgError, "clickhouse-native: ssl option keys must be Symbols or Strings");
+            }
+        }
+    }
+
+    static const char* known[] = {"ca_file", "ca_path", "verify", "sni", "min_tls",
+                                  "use_default_ca", nullptr};
+    VALUE keys = rb_funcall(ssl, rb_intern("keys"), 0);
+    for (long i = 0; i < RARRAY_LEN(keys); i++) {
+        VALUE k = rb_ary_entry(keys, i);
+        std::string name = SYMBOL_P(k) ? rb_id2name(SYM2ID(k)) : StringValueCStr(k);
+        bool ok = false;
+        for (const char** p = known; *p; ++p) if (name == *p) ok = true;
+        if (!ok) {
+            rb_raise(rb_eArgError,
+                     "clickhouse-native: unknown ssl option %s (known: ca_file, ca_path, verify, "
+                     "sni, min_tls, use_default_ca)", name.c_str());
+        }
+    }
+
+    std::vector<std::string> files;
+    ssl_hash_lookup_strings(ssl, "ca_file", &files);
+    if (!files.empty()) so.SetPathToCAFiles(files);
+
+    std::vector<std::string> dir;
+    ssl_hash_lookup_strings(ssl, "ca_path", &dir);
+    if (!dir.empty()) so.SetPathToCADirectory(dir.front());
+
+    so.SetSkipVerification(!kwarg_bool_or_default(ssl, "verify", true));
+    so.SetUseSNI(kwarg_bool_or_default(ssl, "sni", true));
+    so.SetUseDefaultCALocations(kwarg_bool_or_default(ssl, "use_default_ca", true));
+
+    VALUE min_tls = rb_hash_lookup2(ssl, ID2SYM(rb_intern("min_tls")), Qnil);
+    if (!NIL_P(min_tls)) so.SetMinProtocolVersion(tls_version_from(min_tls));
+    return so;
+}
+#endif
+
+// Client.new(host:, port:, database:, user:, password:, secure:, ssl:)
 static VALUE ch_client_initialize(int argc, VALUE* argv, VALUE self) {
     VALUE kwargs = Qnil;
     rb_scan_args(argc, argv, "0:", &kwargs);
     if (NIL_P(kwargs)) kwargs = rb_hash_new();
 
+    // TLS. `ssl:` alone implies secure; an explicit `secure: false` together
+    // with `ssl:` is a contradiction, so reject it rather than silently going
+    // plaintext. Port defaults to 9440 (the native TLS port) when secure.
+    VALUE ssl_opt = rb_hash_lookup2(kwargs, ID2SYM(rb_intern("ssl")), Qnil);
+    if (ssl_opt == Qfalse) ssl_opt = Qnil;  // `ssl: false` means no ssl options, not "TLS on"
+    VALUE secure_opt = rb_hash_lookup2(kwargs, ID2SYM(rb_intern("secure")), Qundef);
+    bool secure = (secure_opt == Qundef || NIL_P(secure_opt)) ? !NIL_P(ssl_opt) : RTEST(secure_opt);
+    if (!secure && !NIL_P(ssl_opt)) {
+        rb_raise(rb_eArgError, "clickhouse-native: ssl: options given together with secure: false");
+    }
+#ifndef CHN_WITH_OPENSSL
+    if (secure) {
+        rb_raise(err_tls_unavailable,
+                 "clickhouse-native was built without OpenSSL, so secure: true / ssl: cannot be "
+                 "used. Reinstall the gem with CLICKHOUSE_NATIVE_WITH_OPENSSL=1 (needs libssl-dev) "
+                 "or `gem install clickhouse-native -- --with-openssl`.");
+    }
+#endif
+
     std::string host = kwarg_str(kwargs, "host", "localhost");
-    uint16_t port = kwarg_uint16(kwargs, "port", 9000);
+    uint16_t port = kwarg_uint16(kwargs, "port", secure ? 9440 : 9000);
     std::string database = kwarg_str(kwargs, "database", "default");
     std::string user = kwarg_str(kwargs, "user", "default");
     std::string password = kwarg_str(kwargs, "password", "");
@@ -904,6 +1038,15 @@ static VALUE ch_client_initialize(int argc, VALUE* argv, VALUE self) {
             .SetPingBeforeQuery(ping_before_query)
             .TcpKeepAlive(tcp_keepalive)
             .SetRetryTimeout(std::chrono::seconds(retry_timeout));
+#ifdef CHN_WITH_OPENSSL
+        if (secure) {
+            // Built outside the try: it may rb_raise (ArgumentError), which
+            // must not unwind through a C++ handler.
+            ClientOptions::SSLOptions ssl_options = build_ssl_options(ssl_opt);
+            try { opts.SetSSLOptions(ssl_options); }
+            catch (const std::exception& e) { raise_mapped_ex(e); }
+        }
+#endif
         // The constructor connects and handshakes, and retries for
         // SetRetryTimeout seconds against an unreachable host - long enough to
         // freeze every other thread if it ran under the GVL. No unblock
@@ -919,6 +1062,7 @@ static VALUE ch_client_initialize(int argc, VALUE* argv, VALUE self) {
 
     rb_ivar_set(self, rb_intern("@host"), rb_utf8_str_new(host.data(), host.size()));
     rb_ivar_set(self, rb_intern("@port"), UINT2NUM(port));
+    rb_ivar_set(self, rb_intern("@secure"), secure ? Qtrue : Qfalse);
     rb_ivar_set(self, rb_intern("@database"), rb_utf8_str_new(database.data(), database.size()));
     rb_ivar_set(self, rb_intern("@ping_before_query"), ping_before_query ? Qtrue : Qfalse);
     rb_ivar_set(self, rb_intern("@tcp_keepalive"), tcp_keepalive ? Qtrue : Qfalse);
@@ -1466,6 +1610,18 @@ extern "C" void Init_clickhouse_native(void) {
     err_encoder     = rb_const_get(rb_mClickhouseNative, rb_intern("EncoderError"));
     err_decoder     = rb_const_get(rb_mClickhouseNative, rb_intern("DecoderError"));
     err_unsupported = rb_const_get(rb_mClickhouseNative, rb_intern("UnsupportedTypeError"));
+    err_tls = rb_const_get(rb_mClickhouseNative, rb_intern("TLSError"));
+    err_tls_unavailable = rb_const_get(rb_mClickhouseNative, rb_intern("TLSUnavailableError"));
+    rb_global_variable(&err_tls);
+    rb_global_variable(&err_tls_unavailable);
+#ifdef CHN_WITH_OPENSSL
+    rb_define_const(rb_mClickhouseNative, "OPENSSL", Qtrue);
+    rb_define_const(rb_mClickhouseNative, "OPENSSL_VERSION",
+                    rb_obj_freeze(rb_utf8_str_new_cstr(OpenSSL_version(OPENSSL_VERSION))));
+#else
+    rb_define_const(rb_mClickhouseNative, "OPENSSL", Qfalse);
+    rb_define_const(rb_mClickhouseNative, "OPENSSL_VERSION", Qnil);
+#endif
     rb_global_variable(&err_base);
     rb_global_variable(&err_connection);
     rb_global_variable(&err_timeout);

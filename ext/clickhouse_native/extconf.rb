@@ -11,7 +11,23 @@ VENDOR = File.expand_path("vendor/clickhouse-cpp", EXT_DIR)
 # builds don't share a CMakeCache.txt (which burns in absolute paths
 # like the host cmake binary).
 ARCH = RbConfig::CONFIG["arch"] || "unknown"
-BUILD_DIR = File.expand_path("../../tmp/cpp-build-#{ARCH}", EXT_DIR)
+
+# TLS (OpenSSL) is opt-in: with it on, the build needs the OpenSSL headers
+# (libssl-dev / openssl-devel) and the resulting .so links libssl/libcrypto
+# dynamically. Enable with either
+#   CLICKHOUSE_NATIVE_WITH_OPENSSL=1          (env, works under `bundle install`)
+#   gem install clickhouse-native -- --with-openssl[=/prefix]
+#   bundle config build.clickhouse-native --with-openssl
+# The cmake build dir is keyed by the choice, so flipping it never reuses a
+# CMakeCache.txt configured for the other setting.
+OPENSSL_OPT = with_config("openssl")
+OPENSSL_ENV = ENV["CLICKHOUSE_NATIVE_WITH_OPENSSL"].to_s.strip.downcase
+OPENSSL_ENV_ON = %w[1 true yes on].include?(OPENSSL_ENV)
+WITH_OPENSSL = !(OPENSSL_OPT.nil? || OPENSSL_OPT == false) || OPENSSL_ENV_ON
+OPENSSL_PREFIX = OPENSSL_OPT.is_a?(String) ? OPENSSL_OPT : nil
+BUILD_DIR = File.expand_path(
+  "../../tmp/cpp-build-#{ARCH}#{'-ssl' if WITH_OPENSSL}", EXT_DIR
+)
 
 def fatal(msg)
   warn
@@ -106,6 +122,8 @@ unless find_executable(cxx.split.first)
 end
 
 FileUtils.mkdir_p(BUILD_DIR)
+# Tells `rake cpp_rebuild` which build directory this Makefile was configured against.
+File.write(File.expand_path("../../tmp/cpp-build-#{ARCH}.dir", EXT_DIR), BUILD_DIR)
 
 darwin_cross = ARCH.include?("darwin") && Dir.exist?("/opt/osxcross")
 
@@ -119,7 +137,7 @@ configure_args = [
   "-DBUILD_SHARED_LIBS=OFF",
   "-DBUILD_BENCHMARK=OFF",
   "-DBUILD_TESTS=OFF",
-  "-DWITH_OPENSSL=OFF",
+  "-DWITH_OPENSSL=#{WITH_OPENSSL ? 'ON' : 'OFF'}",
   # clickhouse-cpp v2.6.2 added a distinct Bool column; this gem relies on
   # Bool normalising to UInt8 (see the declared-type handling in client.cpp).
   # Pin the upstream default ON so a future default flip can't break us.
@@ -127,6 +145,19 @@ configure_args = [
   "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
   "-DCMAKE_BUILD_TYPE=Release"
 ]
+
+configure_args << "-DOPENSSL_ROOT_DIR=#{OPENSSL_PREFIX}" if WITH_OPENSSL && OPENSSL_PREFIX
+
+if WITH_OPENSSL && !(OPENSSL_PREFIX || have_header("openssl/ssl.h"))
+  fatal <<~MSG
+    OpenSSL was requested (CLICKHOUSE_NATIVE_WITH_OPENSSL / --with-openssl)
+    but <openssl/ssl.h> was not found.
+
+    Ubuntu/Debian:  sudo apt-get install -y libssl-dev
+    Alpine:         apk add --no-cache openssl-dev
+    macOS:          brew install openssl@3 and pass --with-openssl=$(brew --prefix openssl@3)
+  MSG
+end
 
 if darwin_cross
   # osxcross defaults MACOSX_DEPLOYMENT_TARGET to 10.13, but
@@ -178,6 +209,23 @@ if darwin_cross
 end
 
 have_library("c++") || have_library("stdc++")
+
+if WITH_OPENSSL
+  # mkmf links the .so from the collected .a files only, so cmake's
+  # OpenSSL::SSL dependency is not carried over: name libssl/libcrypto here.
+  if OPENSSL_PREFIX
+    $CPPFLAGS = "#{$CPPFLAGS} -I#{File.join(OPENSSL_PREFIX, 'include')}"
+    %w[lib lib64].each do |d|
+      dir = File.join(OPENSSL_PREFIX, d)
+      $LDFLAGS = "#{$LDFLAGS} -L#{dir} -Wl,-rpath,#{dir}" if Dir.exist?(dir)
+    end
+  elsif !pkg_config("openssl")
+    (have_library("ssl") && have_library("crypto")) or
+      fatal("could not link libssl/libcrypto (is libssl-dev installed?)")
+  end
+  $libs = "#{$libs} -lssl -lcrypto" unless $libs.include?("-lssl")
+  $defs << "-DCHN_WITH_OPENSSL"
+end
 
 $objs = ["client.o"]
 $srcs = ["client.cpp"]

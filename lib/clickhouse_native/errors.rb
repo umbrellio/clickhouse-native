@@ -6,6 +6,13 @@ module ClickhouseNative
   class ConnectionError < Error; end
   class TimeoutError < ConnectionError; end
 
+  # TLS handshake / certificate verification failure, or a read on a TLS
+  # socket the peer closed. A ConnectionError so Pool discards and retries.
+  class TLSError < ConnectionError; end
+
+  # secure: true / ssl: requested on a gem built without OpenSSL.
+  class TLSUnavailableError < Error; end
+
   class ProtocolError < Error; end
 
   class ServerError < Error

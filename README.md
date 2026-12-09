@@ -408,3 +408,36 @@ Created by Claude AI with some help of Yuri Smirnov.
 <a href="https://github.com/umbrellio/">
 <img style="float: left;" src="https://umbrellio.github.io/Umbrellio/supported_by_umbrellio.svg" alt="Supported by Umbrellio" width="439" height="72">
 </a>
+
+## TLS (ClickHouse Cloud, port 9440)
+
+TLS is opt-in at build time because it needs the OpenSSL headers:
+
+```sh
+# Debian/Ubuntu: apt-get install -y libssl-dev
+CLICKHOUSE_NATIVE_WITH_OPENSSL=1 bundle install
+# or: gem install clickhouse-native -- --with-openssl[=/openssl/prefix]
+# or: bundle config set build.clickhouse-native --with-openssl
+```
+
+The extension links `libssl`/`libcrypto` dynamically, so the runtime image needs
+`libssl3` (and `ca-certificates` to verify public CAs such as ClickHouse Cloud's).
+`ClickhouseNative::OPENSSL` / `ClickhouseNative::OPENSSL_VERSION` tell what was built.
+Precompiled platform gems are built without OpenSSL; to use TLS install the
+source gem (`force_ruby_platform: true` for this gem, or a git source).
+
+```ruby
+ClickhouseNative::Pool.new(
+  host: "xxx.clickhouse.cloud", port: 9440, secure: true,
+  ssl: { ca_file: "/etc/ssl/my-ca.pem", min_tls: "1.2" }, # all ssl keys optional
+)
+```
+
+`ssl:` keys: `ca_file` (String or Array), `ca_path`, `verify` (default `true`; `false`
+skips all certificate checks, testing only), `sni` (default `true`), `min_tls`
+(`"1.2"`/`"1.3"`), `use_default_ca` (default `true`). `ssl:` alone implies `secure: true`;
+`secure: true` defaults the port to 9440 in `Client.new`. The server certificate chain
+and host name are both verified; a name or CA mismatch raises
+`ClickhouseNative::TLSError` (a `ConnectionError`). `secure:`/`ssl:` on a gem built
+without OpenSSL raise `ClickhouseNative::TLSUnavailableError`.
+Connecting by IP address only verifies if the certificate carries a matching IP SAN.
