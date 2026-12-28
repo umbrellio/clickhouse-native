@@ -17,7 +17,7 @@ Precompiled native gems are published for:
 - `x86_64-linux-gnu`, `aarch64-linux-gnu`
 - `x86_64-darwin`, `arm64-darwin`
 
-For Ruby ABIs 3.3, 3.4, 4.0. On those platforms `gem install` drops in a prebuilt `.bundle` / `.so` with no compiler toolchain required.
+For Ruby ABIs 3.3, 3.4, 4.0, 4.1. The Linux builds need glibc 2.35 or newer. On those platforms `gem install` drops in a prebuilt `.bundle` / `.so` with no compiler toolchain required.
 
 On anything else, `gem install` falls back to compiling the vendored clickhouse-cpp from source. You'll need:
 
