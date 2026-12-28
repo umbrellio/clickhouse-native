@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: "4.0"
+          ruby-version: "4.1"
           bundler-cache: true
       - run: bundle exec rubocop --format github
 
@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ruby: ["3.3", "3.4", "4.0"]
+        ruby: ["3.3", "3.4", "4.0", "4.1"]
         ch: ["24.8", "25.3"]
     services:
       clickhouse:
@@ -61,11 +61,11 @@ jobs:
 
   macos-compile:
     name: macos compile (ruby-${{ matrix.ruby }})
-    runs-on: macos-14
+    runs-on: macos-26
     strategy:
       fail-fast: false
       matrix:
-        ruby: ["3.3", "4.0"]
+        ruby: ["3.3", "4.1"]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -80,3 +80,27 @@ jobs:
         run: bundle exec rake compile
       # No ClickHouse service on macOS runners — specs would fail on the
       # :clickhouse-tagged examples. We verify the build only.
+
+  # A merge that bumps the version publishes the gems at once, so a broken
+  # cross build has to fail here.
+  cross-compile:
+    name: cross-compile ${{ matrix.platform }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - x86_64-linux-gnu
+          - aarch64-linux-gnu
+          - x86_64-darwin
+          - arm64-darwin
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "4.1"
+          bundler-cache: true
+      - name: Cross-compile ${{ matrix.platform }}
+        run: bundle exec rake gem:cross:${{ matrix.platform }}

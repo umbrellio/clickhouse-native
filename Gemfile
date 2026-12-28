@@ -7,7 +7,7 @@ gemspec
 group :development, :test do
   gem "rake", "~> 13.2"
   gem "rake-compiler", "~> 1.2"
-  gem "rake-compiler-dock", "~> 1.9"
+  gem "rake-compiler-dock", "~> 1.13"
   gem "rspec", "~> 3.13"
   gem "rubocop-config-umbrellio"
 end

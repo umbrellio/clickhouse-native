@@ -21,7 +21,7 @@ CROSS_PLATFORMS = %w[
 # Ruby ABIs to build pre-compiled gems for. Patch versions must match
 # what rake-compiler-dock ships pre-installed (see
 # /usr/local/rake-compiler/ruby/<platform> inside the image).
-CROSS_RUBIES = %w[3.3.11 3.4.9 4.0.2].freeze
+CROSS_RUBIES = %w[3.3.12 3.4.11 4.0.7 4.1.0].freeze
 
 Rake::ExtensionTask.new("clickhouse_native", GEMSPEC) do |ext|
   ext.lib_dir = "lib/clickhouse_native"
